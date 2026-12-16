@@ -1,10 +1,17 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Car,
   ChevronDown,
   ChevronUp,
   Compass,
+  Download,
   Globe2,
   Grid,
+  HardDrive,
   Info,
   MapPin,
   Minus,
@@ -13,13 +20,20 @@ import {
   Search,
   Sparkles,
   Sun,
+  Trash2,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import { LANDMARK_PRESETS, OSM_LAYERS, OsmLayerConfig } from '../globe/osmLayers';
 import { formatCoord } from '../globe/projection';
+import {
+  CacheStats,
+  PackDownloadProgress,
+  REGION_PACK_OPTIONS,
+} from '../street/offlineCache';
 import { KADAPPURAM_PRESET } from '../street/regionProfile';
+import { DriveInputState } from '../street/testCar';
 import { TelemetryState } from './GlobeCanvas';
 
 interface NominatimResult {
@@ -43,6 +57,13 @@ interface GlobeOverlayProps {
   onToggleAutoSpin: () => void;
   forceOffline: boolean;
   onToggleForceOffline: () => void;
+  driveMode: boolean;
+  onToggleDriveMode: () => void;
+  followCar: boolean;
+  onToggleFollowCar: () => void;
+  onRecenterCar: () => void;
+  onSetDriveInput: (key: keyof DriveInputState, active: boolean) => void;
+  onResetDriveInputs: () => void;
   onFlyTo: (
     lat: number,
     lon: number,
@@ -54,6 +75,16 @@ interface GlobeOverlayProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onResetView: () => void;
+  cacheStats: CacheStats | null;
+  onClearCache: () => void;
+  regionSetupOpen: boolean;
+  onOpenRegionSetup: () => void;
+  onDismissRegionSetup: () => void;
+  selectedRegionId: string;
+  packSizeMb: number;
+  downloadingPack: boolean;
+  packProgress: PackDownloadProgress | null;
+  onDownloadRegionPack: (regionId: string, packMb: number) => void;
   telemetry: TelemetryState;
   pinnedLabel: string | null;
 }
@@ -71,33 +102,123 @@ export default function GlobeOverlay({
   onToggleAutoSpin,
   forceOffline,
   onToggleForceOffline,
+  driveMode,
+  onToggleDriveMode,
+  followCar,
+  onToggleFollowCar,
+  onRecenterCar,
+  onSetDriveInput,
+  onResetDriveInputs,
   onFlyTo,
   onZoomIn,
   onZoomOut,
   onResetView,
+  cacheStats,
+  onClearCache,
+  regionSetupOpen,
+  onOpenRegionSetup,
+  onDismissRegionSetup,
+  selectedRegionId,
+  packSizeMb,
+  downloadingPack,
+  packProgress,
+  onDownloadRegionPack,
   telemetry,
   pinnedLabel,
 }: GlobeOverlayProps) {
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [activeTab, setActiveTab] = useState<'explore' | 'styles'>('explore');
+  const [draftRegionId, setDraftRegionId] = useState(selectedRegionId);
+  const [draftPackMb, setDraftPackMb] = useState(packSizeMb);
+  const [cacheJustCleared, setCacheJustCleared] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<NominatimResult[]>([]);
   const [showAttributionInfo, setShowAttributionInfo] = useState(false);
+  const [activeKeys, setActiveKeys] = useState<DriveInputState>({
+    forward: false,
+    backward: false,
+    left: false,
+    right: false,
+    brake: false,
+  });
   const searchPanelRef = useRef<HTMLDivElement | null>(null);
+
+  const setDriveControl = (key: keyof DriveInputState, active: boolean) => {
+    onSetDriveInput(key, active);
+    setActiveKeys((prev) => (prev[key] === active ? prev : { ...prev, [key]: active }));
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+
       if (e.key === 'h' || e.key === 'H') {
         setDockCollapsed((prev) => !prev);
+        return;
+      }
+
+      if (!driveMode || telemetry.viewMode !== 'street') return;
+
+      const k = e.key.toLowerCase();
+      if (k === 'w' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setDriveControl('forward', true);
+      } else if (k === 's' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setDriveControl('backward', true);
+      } else if (k === 'a' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setDriveControl('left', true);
+      } else if (k === 'd' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setDriveControl('right', true);
+      } else if (e.code === 'Space') {
+        e.preventDefault();
+        setDriveControl('brake', true);
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!driveMode || telemetry.viewMode !== 'street') return;
+      const k = e.key.toLowerCase();
+      if (k === 'w' || e.key === 'ArrowUp') setDriveControl('forward', false);
+      else if (k === 's' || e.key === 'ArrowDown') setDriveControl('backward', false);
+      else if (k === 'a' || e.key === 'ArrowLeft') setDriveControl('left', false);
+      else if (k === 'd' || e.key === 'ArrowRight') setDriveControl('right', false);
+      else if (e.code === 'Space') setDriveControl('brake', false);
+    };
+
+    const onBlur = () => {
+      onResetDriveInputs();
+      setActiveKeys({ forward: false, backward: false, left: false, right: false, brake: false });
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [driveMode, telemetry.viewMode, onSetDriveInput, onResetDriveInputs]);
+
+  useEffect(() => {
+    if (!driveMode) {
+      setActiveKeys({ forward: false, backward: false, left: false, right: false, brake: false });
+    }
+  }, [driveMode]);
+
+  useEffect(() => {
+    setDraftRegionId(selectedRegionId);
+  }, [selectedRegionId]);
+
+  useEffect(() => {
+    setDraftPackMb(packSizeMb);
+  }, [packSizeMb]);
 
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
@@ -108,6 +229,14 @@ export default function GlobeOverlay({
     document.addEventListener('mousedown', onPointerDown);
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, []);
+
+  void followCar;
+  void onToggleFollowCar;
+  void onRecenterCar;
+
+  const cachedMbText = cacheStats
+    ? `${(cacheStats.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+    : '0.0 MB';
 
   const handleSearch = async (e: FormEvent) => {
     e.preventDefault();
@@ -186,142 +315,406 @@ export default function GlobeOverlay({
       ? null
       : pinnedLabel;
 
+  const isCleanDriveHud = driveMode && telemetry.viewMode === 'street';
+
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-5">
-      {/* Top-Left Minimal Identity & Live Coordinate Telemetry */}
-      <div className="flex items-start justify-between gap-4">
-        <div className="pointer-events-auto rounded-xl border border-white/10 bg-[#0a101f]/90 px-4 py-3 shadow-lg max-w-[calc(100vw-2rem)]">
-          <div className="flex items-center gap-2.5">
-            <Globe2 className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
-            <h1 className="text-sm font-semibold tracking-tight text-slate-100 whitespace-nowrap">
-              TerraOSM
-            </h1>
-            <span className="text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <span className="text-xs text-slate-300 truncate">
-              {telemetry.viewMode === 'street' ? 'Street 3D World' : activeLayer.name}
-            </span>
-          </div>
+      {/* Top Row: Clean single Return button during Drive mode, or Telemetry + Actions in Map/Globe */}
+      <div className={`flex items-start gap-4 ${isCleanDriveHud ? 'justify-end' : 'justify-between'}`}>
+        {!isCleanDriveHud && (
+          <div className="pointer-events-auto rounded-xl border border-white/10 bg-[#0a101f]/90 px-4 py-3 shadow-lg max-w-[calc(100vw-2rem)]">
+            <div className="flex items-center gap-2.5">
+              <Globe2 className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+              <h1 className="text-sm font-semibold tracking-tight text-slate-100 whitespace-nowrap">
+                TerraOSM
+              </h1>
+              <span className="text-slate-600" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-xs text-slate-300 truncate">
+                {telemetry.viewMode === 'street' ? 'Street 3D World' : activeLayer.name}
+              </span>
+            </div>
 
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 font-mono-tabular">
-            <span className="text-slate-400">{coordSource}:</span>
-            <span>{formatCoord(displayLat, 'N', 'S')}</span>
-            <span>{formatCoord(displayLon, 'E', 'W')}</span>
-            <span className="text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <span>Zoom {telemetry.activeZoom}</span>
-            <span className="text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <span>{altitudeText}</span>
-            {telemetry.cursorTile && (
-              <>
-                <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
-                  ·
-                </span>
-                <span className="text-slate-400 hidden sm:inline">
-                  Tile {telemetry.cursorTile.z}/{telemetry.cursorTile.x}/{telemetry.cursorTile.y}
-                </span>
-              </>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 font-mono-tabular">
+              <span className="text-slate-400">{coordSource}:</span>
+              <span>{formatCoord(displayLat, 'N', 'S')}</span>
+              <span>{formatCoord(displayLon, 'E', 'W')}</span>
+              <span className="text-slate-600" aria-hidden="true">
+                ·
+              </span>
+              <span>Zoom {telemetry.activeZoom}</span>
+              <span className="text-slate-600" aria-hidden="true">
+                ·
+              </span>
+              <span>{altitudeText}</span>
+              {telemetry.cursorTile && (
+                <>
+                  <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-slate-400 hidden sm:inline">
+                    Tile {telemetry.cursorTile.z}/{telemetry.cursorTile.x}/{telemetry.cursorTile.y}
+                  </span>
+                </>
+              )}
+            </div>
+
+            {telemetry.viewMode === 'street' && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-300">
+                {streetSourceLabel && (
+                  <span className={telemetry.streetStatus === 'loading' ? 'text-sky-300 font-medium' : ''}>
+                    {streetSourceLabel}
+                  </span>
+                )}
+                {telemetry.regionLabel && (
+                  <>
+                    <span className="text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-slate-400">{telemetry.regionLabel}</span>
+                  </>
+                )}
+                {telemetry.buildingCount > 0 && (
+                  <>
+                    <span className="text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-slate-400 font-mono-tabular">
+                      {telemetry.buildingCount} buildings
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {visiblePinnedLabel && (
+              <div className="mt-1.5 flex items-center gap-1.5 text-xs text-amber-300">
+                <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate max-w-[280px]">{visiblePinnedLabel}</span>
+              </div>
             )}
           </div>
+        )}
 
-          {telemetry.viewMode === 'street' && (
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-300">
-              {streetSourceLabel && (
-                <span className={telemetry.streetStatus === 'loading' ? 'text-sky-300 font-medium' : ''}>
-                  {streetSourceLabel}
-                </span>
-              )}
-              {telemetry.regionLabel && (
-                <>
-                  <span className="text-slate-600" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="text-slate-400">{telemetry.regionLabel}</span>
-                </>
-              )}
-              {telemetry.buildingCount > 0 && (
-                <>
-                  <span className="text-slate-600" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="text-slate-400 font-mono-tabular">
-                    {telemetry.buildingCount} buildings
-                  </span>
-                </>
-              )}
-            </div>
-          )}
-
-          {visiblePinnedLabel && (
-            <div className="mt-1.5 flex items-center gap-1.5 text-xs text-amber-300">
-              <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate max-w-[280px]">{visiblePinnedLabel}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Quick Top-Right Action: Jump straight into Kadappuram Street 3D or Return to Globe */}
-        <div className="pointer-events-auto hidden sm:flex items-center gap-2">
-          {telemetry.viewMode === 'street' ? (
+        {/* Top-Right Action: Single Return button in Drive mode; Region Pack / Clear Cache / Reset / Test Drive otherwise */}
+        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
+          {isCleanDriveHud ? (
             <button
               type="button"
-              onClick={onResetView}
-              className="h-10 rounded-xl border border-white/15 bg-[#0a101f]/90 px-3.5 text-xs font-medium text-slate-100 hover:bg-[#131d36] transition-colors whitespace-nowrap shadow-lg"
+              onClick={onToggleDriveMode}
+              className="h-10 rounded-xl border border-white/20 bg-[#0a101f]/88 px-4 text-xs font-semibold text-slate-100 hover:bg-[#131d36] transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5"
             >
-              Return to Globe
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Return</span>
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={() =>
-                onFlyTo(
-                  KADAPPURAM_PRESET.lat,
-                  KADAPPURAM_PRESET.lon,
-                  0.000048,
-                  true,
-                  `${KADAPPURAM_PRESET.name} (${KADAPPURAM_PRESET.localLabel})`,
-                  KADAPPURAM_PRESET.localLabel,
-                )
-              }
-              className="h-10 rounded-xl border border-sky-400/40 bg-[#0a101f]/92 px-3.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition-colors whitespace-nowrap shadow-lg flex items-center gap-2"
-            >
-              <MapPin className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-              <span>Street 3D: {KADAPPURAM_PRESET.name} · {KADAPPURAM_PRESET.localLabel}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onOpenRegionSetup}
+                title="Download surrounding region pack for offline play"
+                className="h-10 rounded-xl border border-white/15 bg-[#0a101f]/90 px-3 text-xs font-medium text-slate-200 hover:bg-[#131d36] transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5"
+              >
+                <Download className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Offline Pack</span>
+                <span className="font-mono-tabular text-[11px] text-slate-400">({cachedMbText})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onClearCache();
+                  setCacheJustCleared(true);
+                  window.setTimeout(() => setCacheJustCleared(false), 1800);
+                }}
+                title="Wipe stored OSM chunks, elevation grids, and cached tiles"
+                className="h-10 rounded-xl border border-white/15 bg-[#0a101f]/90 px-3 text-xs font-medium text-slate-200 hover:border-amber-400/45 hover:text-amber-200 transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5"
+              >
+                <Trash2 className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                <span>{cacheJustCleared ? 'Cleared' : 'Clear Cache'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onResetView}
+                title="Reset session, view, and controls"
+                className="h-10 rounded-xl border border-white/15 bg-[#0a101f]/90 px-3 text-xs font-medium text-slate-200 hover:bg-[#131d36] transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-slate-300 shrink-0" aria-hidden="true" />
+                <span>Reset</span>
+              </button>
+
+              {telemetry.viewMode === 'street' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={onToggleDriveMode}
+                    aria-pressed={driveMode}
+                    className="h-10 rounded-xl border border-emerald-400/45 bg-[#0a101f]/92 px-3.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition-colors whitespace-nowrap shadow-lg flex items-center gap-1.5"
+                  >
+                    <Car className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Test Drive</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onResetView}
+                    className="h-10 rounded-xl border border-white/15 bg-[#0a101f]/90 px-3.5 text-xs font-medium text-slate-100 hover:bg-[#131d36] transition-colors whitespace-nowrap shadow-lg"
+                  >
+                    Return to Globe
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onFlyTo(
+                      KADAPPURAM_PRESET.lat,
+                      KADAPPURAM_PRESET.lon,
+                      0.000048,
+                      true,
+                      `${KADAPPURAM_PRESET.name} (${KADAPPURAM_PRESET.localLabel})`,
+                      KADAPPURAM_PRESET.localLabel,
+                    )
+                  }
+                  className="h-10 rounded-xl border border-sky-400/40 bg-[#0a101f]/92 px-3 sm:px-3.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition-colors whitespace-nowrap shadow-lg flex items-center gap-2"
+                >
+                  <MapPin className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">
+                    Street 3D: {KADAPPURAM_PRESET.name} · {KADAPPURAM_PRESET.localLabel}
+                  </span>
+                  <span className="sm:hidden">{KADAPPURAM_PRESET.name}</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
 
-      {/* Bottom Area: Collapsible Center Dock + Always-Visible Bottom-Right OSM Attribution */}
-      <div className="relative flex flex-col items-center justify-end gap-2">
-        <div className="pointer-events-auto flex items-center">
-          <button
-            type="button"
-            onClick={() => setDockCollapsed((v) => !v)}
-            aria-expanded={!dockCollapsed}
-            title="Toggle controls (H)"
-            className="flex items-center gap-1.5 rounded-t-lg border border-b-0 border-white/10 bg-[#0a101f]/92 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white hover:bg-[#11192e] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 whitespace-nowrap"
-          >
-            {dockCollapsed ? (
-              <>
-                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Show Controls</span>
-              </>
-            ) : (
-              <>
-                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Hide Controls</span>
-              </>
-            )}
-          </button>
-        </div>
+      {/* Country / Region Offline Pack Setup Modal (hidden during active Drive HUD) */}
+      {!isCleanDriveHud && regionSetupOpen && (
+        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#0a101f] p-5 shadow-2xl text-slate-100">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <HardDrive className="h-5 w-5 text-sky-400 shrink-0" aria-hidden="true" />
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Select Country / Region Pack</h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Pre-download nearby roads, terrain &amp; map tiles into browser storage.
+                  </p>
+                </div>
+              </div>
+              {!downloadingPack && (
+                <button
+                  type="button"
+                  onClick={onDismissRegionSetup}
+                  aria-label="Close region selector"
+                  className="p-1 text-slate-400 hover:text-white"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
 
-        {!dockCollapsed && (
-          <div className="pointer-events-auto w-full max-w-[940px] rounded-2xl border border-white/10 bg-[#0a101f]/92 p-3 shadow-2xl transition-opacity">
+            <div className="mt-4">
+              <label htmlFor="region-select" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Starting Country &amp; Area
+              </label>
+              <select
+                id="region-select"
+                disabled={downloadingPack}
+                value={draftRegionId}
+                onChange={(e) => setDraftRegionId(e.target.value)}
+                className="h-10 w-full rounded-lg border border-white/15 bg-[#060913] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              >
+                {REGION_PACK_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.country} — {opt.name}
+                    {opt.localLabel ? ` (${opt.localLabel})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="mt-4">
+              <div className="flex items-center justify-between text-xs text-slate-300 mb-1.5">
+                <span>Initial Download Limit</span>
+                <span className="font-mono-tabular text-sky-300">Up to {draftPackMb} MB</span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {[2, 5, 10].map((mb) => (
+                  <button
+                    key={mb}
+                    type="button"
+                    disabled={downloadingPack}
+                    onClick={() => setDraftPackMb(mb)}
+                    className={`h-9 rounded-lg border text-xs font-medium transition-colors ${
+                      draftPackMb === mb
+                        ? 'border-sky-400 bg-sky-500/20 text-white'
+                        : 'border-white/10 bg-[#060913] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {mb} MB
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {packProgress && (
+              <div className="mt-4 rounded-lg border border-white/10 bg-[#060913] p-3">
+                <div className="flex items-center justify-between text-xs text-slate-300">
+                  <span className="truncate">{packProgress.statusText}</span>
+                  <span className="font-mono-tabular shrink-0 ml-2 text-sky-300">
+                    {(packProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
+                  </span>
+                </div>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-200"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (packProgress.completedItems / Math.max(1, packProgress.totalItems)) * 100,
+                        ),
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={onDismissRegionSetup}
+                className="h-10 rounded-lg border border-white/10 px-3.5 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+              >
+                {downloadingPack ? 'Cancel' : 'Skip for now'}
+              </button>
+              <button
+                type="button"
+                disabled={downloadingPack}
+                onClick={() => onDownloadRegionPack(draftRegionId, draftPackMb)}
+                className="h-10 rounded-lg bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors flex items-center gap-1.5"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{downloadingPack ? 'Downloading...' : 'Download & Start'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Area: Clean Driving Controls OR Collapsible Dock + Attribution */}
+      <div className="relative flex flex-col items-center justify-end gap-2">
+        {isCleanDriveHud ? (
+          <div className="pointer-events-none w-full flex items-end justify-between gap-3 px-1">
+            <div className="pointer-events-auto flex items-center gap-2">
+              <button
+                type="button"
+                aria-label="Steer left"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setDriveControl('left', true);
+                }}
+                onPointerUp={() => setDriveControl('left', false)}
+                onPointerCancel={() => setDriveControl('left', false)}
+                onLostPointerCapture={() => setDriveControl('left', false)}
+                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                  activeKeys.left
+                    ? 'border-sky-300 bg-sky-500/40 text-white'
+                    : 'border-white/20 bg-[#0a101f]/85 text-slate-100 hover:bg-[#131d36]'
+                }`}
+              >
+                <ArrowLeft className="h-6 w-6" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Steer right"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setDriveControl('right', true);
+                }}
+                onPointerUp={() => setDriveControl('right', false)}
+                onPointerCancel={() => setDriveControl('right', false)}
+                onLostPointerCapture={() => setDriveControl('right', false)}
+                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                  activeKeys.right
+                    ? 'border-sky-300 bg-sky-500/40 text-white'
+                    : 'border-white/20 bg-[#0a101f]/85 text-slate-100 hover:bg-[#131d36]'
+                }`}
+              >
+                <ArrowRight className="h-6 w-6" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="pointer-events-auto flex items-center gap-2">
+              <button
+                type="button"
+                aria-label="Reverse"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setDriveControl('backward', true);
+                }}
+                onPointerUp={() => setDriveControl('backward', false)}
+                onPointerCancel={() => setDriveControl('backward', false)}
+                onLostPointerCapture={() => setDriveControl('backward', false)}
+                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                  activeKeys.backward || activeKeys.brake
+                    ? 'border-amber-300 bg-amber-500/40 text-white'
+                    : 'border-amber-400/40 bg-[#0a101f]/85 text-amber-200 hover:bg-amber-500/20'
+                }`}
+              >
+                <ArrowDown className="h-6 w-6" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Drive forward"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setDriveControl('forward', true);
+                }}
+                onPointerUp={() => setDriveControl('forward', false)}
+                onPointerCancel={() => setDriveControl('forward', false)}
+                onLostPointerCapture={() => setDriveControl('forward', false)}
+                className={`touch-none select-none h-14 w-14 rounded-2xl border flex items-center justify-center shadow-xl transition-colors ${
+                  activeKeys.forward
+                    ? 'border-emerald-300 bg-emerald-500/45 text-white'
+                    : 'border-emerald-400/45 bg-[#0a101f]/85 text-emerald-200 hover:bg-emerald-500/25'
+                }`}
+              >
+                <ArrowUp className="h-6 w-6" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="pointer-events-auto flex items-center">
+              <button
+                type="button"
+                onClick={() => setDockCollapsed((v) => !v)}
+                aria-expanded={!dockCollapsed}
+                title="Toggle controls (H)"
+                className="flex items-center gap-1.5 rounded-t-lg border border-b-0 border-white/10 bg-[#0a101f]/92 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white hover:bg-[#11192e] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 whitespace-nowrap"
+              >
+                {dockCollapsed ? (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Show Controls</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Hide Controls</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {!dockCollapsed && (
+              <div className="pointer-events-auto w-full max-w-[940px] rounded-2xl border border-white/10 bg-[#0a101f]/92 p-3 shadow-2xl transition-opacity">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               {/* Place Search */}
               <div ref={searchPanelRef} className="relative flex-1 min-w-[210px] max-w-[330px]">
@@ -583,6 +976,8 @@ export default function GlobeOverlay({
               )}
             </div>
           </div>
+            )}
+          </>
         )}
 
         {/* Always-Visible Proper OpenStreetMap Attribution (Bottom-Right) */}

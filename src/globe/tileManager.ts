@@ -7,6 +7,11 @@ import {
   tileCenterLatLon,
   tileKey,
 } from './projection';
+import {
+  fetchAndCacheTileBlob,
+  readCachedTileBlob,
+  registerCacheResetListener,
+} from '../street/offlineCache';
 
 const BASE_ZOOM = 2;
 const MAX_ACTIVE_LEAVES = 64;
@@ -23,6 +28,7 @@ interface TileEntry {
   status: TileStatus;
   mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> | null;
   texture: THREE.Texture | null;
+  image: HTMLImageElement | null;
   lastUsedFrame: number;
   priority: number;
   retries: number;
@@ -52,6 +58,7 @@ export class OsmTileManager {
   private currentFocusZoom = 2;
   private disposed = false;
   private layerGeneration = 0;
+  private unregisterCacheReset: () => void;
 
   constructor(
     initialLayer: OsmLayerConfig,
@@ -62,6 +69,43 @@ export class OsmTileManager {
     this.maxAnisotropy = maxAnisotropy;
     this.onTileUpdate = onTileUpdate;
     this.group.name = 'OsmTileGroup';
+    this.unregisterCacheReset = registerCacheResetListener(() => {
+      this.layerGeneration += 1;
+      this.clearAllTiles();
+      this.onTileUpdate();
+    });
+  }
+
+  public getCurrentLayer(): OsmLayerConfig {
+    return this.layer;
+  }
+
+  public getCachedTileImage(z: number, x: number, y: number): HTMLImageElement | null {
+    const entry = this.cache.get(tileKey(z, x, y));
+    if (entry && entry.status === 'loaded' && entry.image && entry.image.complete && entry.image.naturalWidth > 0) {
+      return entry.image;
+    }
+    return null;
+  }
+
+  public getBestAncestorTile(
+    z: number,
+    x: number,
+    y: number,
+  ): { z: number; x: number; y: number; image: HTMLImageElement } | null {
+    let cz = z;
+    let cx = x;
+    let cy = y;
+    while (cz >= BASE_ZOOM) {
+      const img = this.getCachedTileImage(cz, cx, cy);
+      if (img) {
+        return { z: cz, x: cx, y: cy, image: img };
+      }
+      cz -= 1;
+      cx >>= 1;
+      cy >>= 1;
+    }
+    return null;
   }
 
   public setLayer(layer: OsmLayerConfig): void {
@@ -237,6 +281,7 @@ export class OsmTileManager {
         status: 'queued',
         mesh: null,
         texture: null,
+        image: null,
         lastUsedFrame: this.frameCounter,
         priority: z <= BASE_ZOOM ? 500 + priority : priority,
         retries: 0,
@@ -280,12 +325,9 @@ export class OsmTileManager {
 
     const gen = this.layerGeneration;
     const url = resolveTileUrl(this.layer, entry.z, entry.x, entry.y);
+    const cacheBlobKey = `${this.layer.id}/${entry.z}/${entry.x}/${entry.y}`;
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.decoding = 'async';
-
-    img.onload = () => {
+    const completeWithImage = (img: HTMLImageElement) => {
       this.inFlight = Math.max(0, this.inFlight - 1);
       if (this.disposed || gen !== this.layerGeneration || !this.cache.has(entry.key)) {
         this.pumpQueue();
@@ -302,12 +344,13 @@ export class OsmTileManager {
       texture.generateMipmaps = true;
       texture.needsUpdate = true;
 
+      entry.image = img;
       this.attachTextureToEntry(entry, texture);
       this.onTileUpdate();
       this.pumpQueue();
     };
 
-    img.onerror = () => {
+    const handleFailure = () => {
       this.inFlight = Math.max(0, this.inFlight - 1);
       if (this.disposed || gen !== this.layerGeneration || !this.cache.has(entry.key)) {
         this.pumpQueue();
@@ -330,7 +373,39 @@ export class OsmTileManager {
       this.pumpQueue();
     };
 
-    img.src = url;
+    const loadDirectImage = () => {
+      if (!navigator.onLine) {
+        handleFailure();
+        return;
+      }
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.decoding = 'async';
+      img.onload = () => completeWithImage(img);
+      img.onerror = handleFailure;
+      img.src = url;
+    };
+
+    void (async () => {
+      const cachedBlob = await readCachedTileBlob(cacheBlobKey);
+      const blob = cachedBlob ?? (navigator.onLine ? await fetchAndCacheTileBlob(url, cacheBlobKey, 5000) : null);
+      if (blob) {
+        const objUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => {
+          URL.revokeObjectURL(objUrl);
+          completeWithImage(img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objUrl);
+          loadDirectImage();
+        };
+        img.src = objUrl;
+        return;
+      }
+      loadDirectImage();
+    })();
   }
 
   private attachTextureToEntry(entry: TileEntry, texture: THREE.Texture): void {
@@ -421,6 +496,7 @@ export class OsmTileManager {
       entry.texture.dispose();
       entry.texture = null;
     }
+    entry.image = null;
   }
 
   public clearAllTiles(): void {
@@ -432,6 +508,7 @@ export class OsmTileManager {
 
   public dispose(): void {
     this.disposed = true;
+    this.unregisterCacheReset();
     this.clearAllTiles();
   }
 }

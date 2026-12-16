@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { MutableRefObject, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -20,9 +20,11 @@ import {
 } from '../globe/sceneParts';
 import { OsmTileManager, TileStats } from '../globe/tileManager';
 import { ElevationField, latLonToLocalMeters, localMetersToLatLon, sampleLocalElevationGrid } from '../street/elevationProvider';
-import { fetchOsmStreetData } from '../street/osmStreetData';
+import { fetchOsmStreetData, StreetWorldData } from '../street/osmStreetData';
 import { classifyRegion, KADAPPURAM_PRESET } from '../street/regionProfile';
-import { buildStreetWorld, StreetBeaconSpec, StreetWorldHandle } from '../street/streetWorldBuilder';
+import { buildStreetWorld, createProvisionalGround, StreetBeaconSpec, StreetWorldHandle } from '../street/streetWorldBuilder';
+import { prefetchStreetTiles } from '../street/streetTileUnderlay';
+import { createTestCar, DriveInputState, findNearestRoadSpawn } from '../street/testCar';
 
 export interface FlyToTarget {
   lat: number;
@@ -50,6 +52,7 @@ export interface TelemetryState {
   elevationSource: 'terrarium' | 'procedural' | null;
   regionLabel: string | null;
   buildingCount: number;
+  carSpeedKmh: number;
 }
 
 interface GlobeCanvasProps {
@@ -59,9 +62,16 @@ interface GlobeCanvasProps {
   solarLighting: boolean;
   autoSpin: boolean;
   forceOffline: boolean;
+  driveMode: boolean;
+  followCar: boolean;
+  driveInputRef: MutableRefObject<DriveInputState>;
+  driveWakeNonce: number;
+  recenterCarNonce: number;
+  onExitDriveMode: () => void;
   flyTo: FlyToTarget | null;
   zoomCommand: { delta: number; nonce: number } | null;
   resetNonce: number;
+  cacheClearNonce: number;
   onTelemetry: (telemetry: TelemetryState) => void;
 }
 
@@ -69,7 +79,7 @@ const MIN_ORBITAL_ALTITUDE = GLOBE_RADIUS * 0.00024; // ~1.53 km handoff thresho
 const MAX_ORBITAL_ALTITUDE = GLOBE_RADIUS * 4.2; // ~26,750 km orbital view
 const STREET_HANDOFF_KM = 1.85;
 const STREET_EXIT_METERS = 1950;
-const STREET_MIN_DIST = 26;
+const STREET_MIN_DIST = 10;
 const STREET_MAX_DIST = 2050;
 
 const _raycaster = new THREE.Raycaster();
@@ -82,7 +92,7 @@ const _currentDir = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _prevCamPos = new THREE.Vector3();
 const _spaceColor = new THREE.Color(0x060913);
-const _skyHorizonColor = new THREE.Color(0xbce0fb);
+const _skyHorizonColor = new THREE.Color(0xcce7fc);
 const _bgColorWork = new THREE.Color();
 
 function createDaySkyDome(): {
@@ -94,7 +104,7 @@ function createDaySkyDome(): {
     uniforms: {
       topColor: { value: new THREE.Color(0x4b91dc) },
       horizonColor: { value: new THREE.Color(0xcce7fc) },
-      groundColor: { value: new THREE.Color(0x9fb8c9) },
+      groundColor: { value: new THREE.Color(0x4e8b44) },
     },
     vertexShader: `
       varying vec3 vLocalPos;
@@ -139,9 +149,16 @@ export default function GlobeCanvas({
   solarLighting,
   autoSpin,
   forceOffline,
+  driveMode,
+  followCar,
+  driveInputRef,
+  driveWakeNonce,
+  recenterCarNonce,
+  onExitDriveMode,
   flyTo,
   zoomCommand,
   resetNonce,
+  cacheClearNonce,
   onTelemetry,
 }: GlobeCanvasProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -153,6 +170,9 @@ export default function GlobeCanvas({
   const solarLightingRef = useRef(solarLighting);
   const autoSpinRef = useRef(autoSpin);
   const forceOfflineRef = useRef(forceOffline);
+  const driveModeRef = useRef(driveMode);
+  const followCarRef = useRef(followCar);
+  const onExitDriveModeRef = useRef(onExitDriveMode);
   const onTelemetryRef = useRef(onTelemetry);
 
   layerRef.current = layer;
@@ -161,6 +181,9 @@ export default function GlobeCanvas({
   solarLightingRef.current = solarLighting;
   autoSpinRef.current = autoSpin;
   forceOfflineRef.current = forceOffline;
+  driveModeRef.current = driveMode;
+  followCarRef.current = followCar;
+  onExitDriveModeRef.current = onExitDriveMode;
   onTelemetryRef.current = onTelemetry;
 
   const engineRef = useRef<{
@@ -169,6 +192,9 @@ export default function GlobeCanvas({
     setAtmosphere: (v: boolean) => void;
     setSolarLighting: (v: boolean) => void;
     setAutoSpin: (v: boolean) => void;
+    setDriveMode: (v: boolean) => void;
+    recenterCar: () => void;
+    wakeLoop: () => void;
     reloadStreetIfActive: () => void;
     startFlyTo: (target: FlyToTarget) => void;
     nudgeZoom: (factor: number) => void;
@@ -208,7 +234,7 @@ export default function GlobeCanvas({
     const scene = new THREE.Scene();
     scene.background = _spaceColor.clone();
 
-    const streetFog = new THREE.FogExp2(0xc6e4fb, 0.00235);
+    const streetFog = new THREE.FogExp2(0xcce7fc, 0.00265);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -287,6 +313,24 @@ export default function GlobeCanvas({
     const skyDome = createDaySkyDome();
     streetRoot.add(skyDome.mesh);
 
+    // Permanent green loading ground surface so chunk edges or loading patches never flash white/blue
+    const greenApronGeom = new THREE.CircleGeometry(2800, 36);
+    greenApronGeom.rotateX(-Math.PI / 2);
+    const greenApronMat = new THREE.MeshStandardMaterial({
+      color: 0x4d8a43,
+      roughness: 0.96,
+      metalness: 0.0,
+    });
+    const greenApronMesh = new THREE.Mesh(greenApronGeom, greenApronMat);
+    greenApronMesh.name = 'GreenLoadingGroundApron';
+    greenApronMesh.position.y = -0.22;
+    greenApronMesh.receiveShadow = true;
+    streetRoot.add(greenApronMesh);
+
+    const testCar = createTestCar();
+    testCar.group.visible = false;
+    streetRoot.add(testCar.group);
+
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
@@ -302,20 +346,65 @@ export default function GlobeCanvas({
       renderer.compile(scene, camera);
     }
 
-    // View mode & street streaming state
+    // View mode & street streaming state (fixed session origin so chunks mount seamlessly without moving the player)
     let viewMode: 'orbital' | 'street' = 'orbital';
     let streetAnchorLat = KADAPPURAM_PRESET.lat;
     let streetAnchorLon = KADAPPURAM_PRESET.lon;
+    let sessionBaseElev: number | undefined;
+    let activeChunkOffsetX = 0;
+    let activeChunkOffsetZ = 0;
     let streetLoadId = 0;
     let activeStreetWorld: StreetWorldHandle | null = null;
+    let provisionalGround: StreetWorldHandle | null = null;
+    let activeStreetData: StreetWorldData | null = null;
     let activeElevation: ElevationField | null = null;
     let activeStreetMarker: { title: string; subtitle?: string; lat: number; lon: number } | null = null;
+
+    interface AheadPreloadState {
+      gen: number;
+      targetLat: number;
+      targetLon: number;
+      dirX: number;
+      dirZ: number;
+      ready: boolean;
+      built: StreetWorldHandle | null;
+      data: StreetWorldData | null;
+      elevation: ElevationField | null;
+    }
+    let preloadGen = 0;
+    let aheadPreload: AheadPreloadState | null = null;
+
+    const clearProvisionalGround = () => {
+      if (provisionalGround) {
+        streetRoot.remove(provisionalGround.group);
+        provisionalGround.dispose();
+        provisionalGround = null;
+      }
+    };
+
+    const clearAheadPreload = (disposeBuilt = true) => {
+      preloadGen += 1;
+      if (aheadPreload) {
+        if (disposeBuilt && aheadPreload.built) {
+          aheadPreload.built.dispose();
+        }
+        aheadPreload = null;
+      }
+    };
 
     let streetStatus: TelemetryState['streetStatus'] = 'idle';
     let streetStatusDetail: string | null = null;
     let elevationSource: TelemetryState['elevationSource'] = null;
     let regionLabel: string | null = null;
     let buildingCount = 0;
+    let carSpeedKmh = 0;
+    let pendingCarRoadSnap = false;
+    let carPlacedInStreet = false;
+    let chunkRevealProgress = 1;
+    let chunkRevealIsSwap = false;
+    let usingCatchupLoad = false;
+    let userOrbiting = false;
+    let lastOrbitDragMs = 0;
 
     const applyLightingForMode = (mode: 'orbital' | 'street', solar: boolean, altKm: number) => {
       if (mode === 'street') {
@@ -379,44 +468,42 @@ export default function GlobeCanvas({
     let cursorLon: number | null = null;
     let lastTelemetryPush = 0;
 
-    const loadStreetArea = async (lat: number, lon: number, shiftOriginOnSwap = false) => {
-      const reqId = ++streetLoadId;
-      const prevAnchorLat = streetAnchorLat;
-      const prevAnchorLon = streetAnchorLon;
-      if (!shiftOriginOnSwap) {
-        streetAnchorLat = lat;
-        streetAnchorLon = lon;
+    const focusChaseCameraOnCar = (smoothResetDist = true) => {
+      const { x, y, z, heading } = testCar.state;
+      controls.target.set(x, y + 1.4, z);
+      if (smoothResetDist) {
+        const rearX = Math.sin(heading);
+        const rearZ = Math.cos(heading);
+        camera.position.set(x + rearX * 22, y + 9.2, z + rearZ * 22);
       }
+      controls.update();
+      zoomState.active = false;
+      zoomState.targetDist = camera.position.distanceTo(controls.target);
+    };
 
-      streetStatus = 'loading';
-      streetStatusDetail = forceOfflineRef.current || !navigator.onLine
-        ? 'Generating coordinate 3D terrain...'
-        : 'Sampling elevation & querying Overpass...';
-      pushTelemetry(true);
-
-      const elevation = await sampleLocalElevationGrid(lat, lon, 680, 76, forceOfflineRef.current);
-      if (disposed || reqId !== streetLoadId) return;
-
-      const region = classifyRegion(lat, lon, elevation.meanRawElev);
-      const data = await fetchOsmStreetData(
-        lat,
-        lon,
-        680,
-        region,
-        elevation,
-        forceOfflineRef.current,
-        (statusMsg) => {
-          if (disposed || reqId !== streetLoadId) return;
-          streetStatusDetail = statusMsg;
-          pushTelemetry(true);
-        },
+    const snapCarToNearestRoad = (repositionChaseCam: boolean) => {
+      const spawn = findNearestRoadSpawn(
+        controls.target.x,
+        controls.target.z,
+        activeStreetData?.roads || [],
+        activeElevation,
+        activeChunkOffsetX,
+        activeChunkOffsetZ,
       );
-      if (disposed || reqId !== streetLoadId) return;
+      testCar.placeAt(spawn.x, spawn.z, spawn.heading, spawn.y);
+      testCar.group.visible = true;
+      carPlacedInStreet = true;
+      pendingCarRoadSnap = false;
+      carSpeedKmh = 0;
+      if (repositionChaseCam && followCarRef.current) {
+        focusChaseCameraOnCar(true);
+      }
+    };
 
-      // Always anchor Kadappuram pin strictly to its real coordinates (10.5424302, 76.0277580)
+    const computeBeaconsForCenter = (lat: number, lon: number, halfExtent: number): StreetBeaconSpec[] => {
       const beacons: StreetBeaconSpec[] = [];
       const [kx, kz] = latLonToLocalMeters(KADAPPURAM_PRESET.lat, KADAPPURAM_PRESET.lon, lat, lon);
-      if (Math.hypot(kx, kz) <= elevation.halfExtent - 35) {
+      if (Math.hypot(kx, kz) <= halfExtent - 35) {
         beacons.push({
           title: KADAPPURAM_PRESET.name,
           subtitle: KADAPPURAM_PRESET.localLabel,
@@ -425,14 +512,13 @@ export default function GlobeCanvas({
         });
       }
 
-      // Show selected non-Kadappuram destination marker ONLY at its own coordinates
       if (activeStreetMarker) {
         const isKadappuramMarker =
           Math.abs(activeStreetMarker.lat - KADAPPURAM_PRESET.lat) < 0.002 &&
           Math.abs(activeStreetMarker.lon - KADAPPURAM_PRESET.lon) < 0.002;
         if (!isKadappuramMarker) {
           const [mx, mz] = latLonToLocalMeters(activeStreetMarker.lat, activeStreetMarker.lon, lat, lon);
-          if (Math.hypot(mx, mz) <= elevation.halfExtent - 35) {
+          if (Math.hypot(mx, mz) <= halfExtent - 35) {
             beacons.push({
               title: activeStreetMarker.title,
               subtitle: activeStreetMarker.subtitle,
@@ -442,20 +528,32 @@ export default function GlobeCanvas({
           }
         }
       }
+      return beacons;
+    };
 
-      const built = buildStreetWorld(data, elevation, region, beacons);
-
-      // Zero-snap chunk swap: shift camera/target relative to new anchor at the exact instant mesh swaps
-      if (shiftOriginOnSwap) {
-        const [dx, dz] = latLonToLocalMeters(lat, lon, prevAnchorLat, prevAnchorLon);
-        camera.position.x -= dx;
-        camera.position.z -= dz;
-        controls.target.x -= dx;
-        controls.target.z -= dz;
-        streetAnchorLat = lat;
-        streetAnchorLon = lon;
+    const swapStreetWorldInstance = (
+      built: StreetWorldHandle,
+      data: StreetWorldData,
+      elevation: ElevationField,
+      regionLabelText: string,
+      newLat: number,
+      newLon: number,
+      isChunkSwap: boolean,
+    ) => {
+      if (sessionBaseElev === undefined) {
+        sessionBaseElev = elevation.baseElevUsed;
       }
 
+      // Position new chunk at its metric offset from the fixed street session origin
+      // so the car, player, heading, and camera never jump or shift when chunks stream in
+      const [gx, gz] = isChunkSwap
+        ? latLonToLocalMeters(newLat, newLon, streetAnchorLat, streetAnchorLon)
+        : [0, 0];
+      activeChunkOffsetX = gx;
+      activeChunkOffsetZ = gz;
+      built.group.position.set(gx, 0, gz);
+
+      clearProvisionalGround();
       if (activeStreetWorld) {
         streetRoot.remove(activeStreetWorld.group);
         activeStreetWorld.dispose();
@@ -463,9 +561,14 @@ export default function GlobeCanvas({
       }
 
       activeStreetWorld = built;
+      activeStreetData = data;
       activeElevation = elevation;
+      chunkRevealProgress = 0;
+      chunkRevealIsSwap = isChunkSwap;
+      built.setRevealProgress?.(0, isChunkSwap);
       streetRoot.add(built.group);
 
+      usingCatchupLoad = false;
       streetStatus = data.source;
       streetStatusDetail =
         data.source === 'overpass'
@@ -474,19 +577,224 @@ export default function GlobeCanvas({
             ? 'Offline · Coordinate 3D World'
             : 'Fallback · Coordinate 3D World';
       elevationSource = elevation.source;
-      regionLabel = region.label;
+      regionLabel = regionLabelText;
       buildingCount = data.buildings.length;
 
-      const groundY = Math.max(0.1, elevation.sampleHeight(controls.target.x, controls.target.z));
-      controls.target.y = groundY;
+      // Never teleport or re-spawn the car once already placed in the street session
+      if (
+        driveModeRef.current &&
+        pendingCarRoadSnap &&
+        !carPlacedInStreet &&
+        Math.abs(testCar.state.speedMps) < 0.3 &&
+        Math.hypot(testCar.state.x, testCar.state.z) < 1.0
+      ) {
+        pendingCarRoadSnap = false;
+        snapCarToNearestRoad(true);
+      } else if (!driveModeRef.current && !isChunkSwap) {
+        const groundY = Math.max(
+          0.1,
+          elevation.sampleHeight(controls.target.x - activeChunkOffsetX, controls.target.z - activeChunkOffsetZ),
+        );
+        controls.target.y = groundY;
+      }
+
       requestRender();
       pushTelemetry(true);
     };
 
+    const startAheadPreload = async (
+      targetLat: number,
+      targetLon: number,
+      dirX: number,
+      dirZ: number,
+    ) => {
+      const gen = ++preloadGen;
+      if (aheadPreload) {
+        if (aheadPreload.built) aheadPreload.built.dispose();
+      }
+      const state: AheadPreloadState = {
+        gen,
+        targetLat,
+        targetLon,
+        dirX,
+        dirZ,
+        ready: false,
+        built: null,
+        data: null,
+        elevation: null,
+      };
+      aheadPreload = state;
+
+      const offlineNow = forceOfflineRef.current || !navigator.onLine;
+      prefetchStreetTiles(targetLat, targetLon, 680, layerRef.current, offlineNow);
+
+      const elevation = await sampleLocalElevationGrid(
+        targetLat,
+        targetLon,
+        680,
+        76,
+        offlineNow,
+        sessionBaseElev,
+      );
+      if (disposed || gen !== preloadGen || viewMode !== 'street') return;
+
+      const region = classifyRegion(targetLat, targetLon, elevation.meanRawElev);
+      const [targetOffX, targetOffZ] = latLonToLocalMeters(targetLat, targetLon, streetAnchorLat, streetAnchorLon);
+      const driveHint = driveModeRef.current
+        ? {
+            localX: testCar.state.x - targetOffX,
+            localZ: testCar.state.z - targetOffZ,
+            heading: testCar.state.heading,
+            active: true,
+          }
+        : undefined;
+      const data = await fetchOsmStreetData(
+        targetLat,
+        targetLon,
+        680,
+        region,
+        elevation,
+        offlineNow,
+        undefined,
+        driveHint,
+      );
+      if (disposed || gen !== preloadGen || viewMode !== 'street') return;
+
+      const beacons = computeBeaconsForCenter(targetLat, targetLon, elevation.halfExtent);
+      const built = buildStreetWorld(data, elevation, region, {
+        layer: layerRef.current,
+        tileLookup: tileManager,
+        forceOffline: offlineNow,
+        onTextureUpdate: requestRender,
+        beacons,
+      });
+
+      if (disposed || gen !== preloadGen || viewMode !== 'street') {
+        built.dispose();
+        return;
+      }
+
+      state.elevation = elevation;
+      state.data = data;
+      state.built = built;
+      state.ready = true;
+    };
+
+    const loadStreetArea = async (
+      lat: number,
+      lon: number,
+      isChunkSwap = false,
+      bypassOverpassCatchup = false,
+    ) => {
+      const reqId = ++streetLoadId;
+      clearAheadPreload(true);
+      usingCatchupLoad = bypassOverpassCatchup;
+
+      if (!isChunkSwap) {
+        streetAnchorLat = lat;
+        streetAnchorLon = lon;
+        sessionBaseElev = undefined;
+        activeChunkOffsetX = 0;
+        activeChunkOffsetZ = 0;
+      }
+
+      const offlineNow = forceOfflineRef.current || !navigator.onLine || bypassOverpassCatchup;
+      streetStatus = 'loading';
+      streetStatusDetail = offlineNow
+        ? 'Generating coordinate 3D terrain...'
+        : 'Sampling elevation & querying Overpass...';
+      pushTelemetry(true);
+
+      const elevation = await sampleLocalElevationGrid(
+        lat,
+        lon,
+        680,
+        76,
+        offlineNow,
+        isChunkSwap ? sessionBaseElev : undefined,
+      );
+      if (disposed || reqId !== streetLoadId) return;
+
+      const region = classifyRegion(lat, lon, elevation.meanRawElev);
+      const [targetOffX, targetOffZ] = isChunkSwap
+        ? latLonToLocalMeters(lat, lon, streetAnchorLat, streetAnchorLon)
+        : [0, 0];
+      const driveHint = driveModeRef.current
+        ? {
+            localX: testCar.state.x - targetOffX,
+            localZ: testCar.state.z - targetOffZ,
+            heading: testCar.state.heading,
+            active: true,
+          }
+        : undefined;
+      const data = await fetchOsmStreetData(
+        lat,
+        lon,
+        680,
+        region,
+        elevation,
+        offlineNow,
+        (statusMsg) => {
+          if (disposed || reqId !== streetLoadId) return;
+          streetStatusDetail = statusMsg;
+          pushTelemetry(true);
+        },
+        driveHint,
+      );
+      if (disposed || reqId !== streetLoadId) return;
+
+      const beacons = computeBeaconsForCenter(lat, lon, elevation.halfExtent);
+      const built = buildStreetWorld(data, elevation, region, {
+        layer: layerRef.current,
+        tileLookup: tileManager,
+        forceOffline: offlineNow,
+        onTextureUpdate: requestRender,
+        beacons,
+      });
+
+      if (disposed || reqId !== streetLoadId) {
+        built.dispose();
+        return;
+      }
+
+      swapStreetWorldInstance(built, data, elevation, region.label, lat, lon, isChunkSwap);
+    };
+
     const enterStreetMode = (lat: number, lon: number, targetAltMeters: number, tilted = true) => {
       viewMode = 'street';
+      streetAnchorLat = lat;
+      streetAnchorLon = lon;
+      sessionBaseElev = undefined;
+      activeChunkOffsetX = 0;
+      activeChunkOffsetZ = 0;
+      carPlacedInStreet = false;
+      pendingCarRoadSnap = false;
       globeGroup.visible = false;
       streetRoot.visible = true;
+
+      clearAheadPreload(true);
+      if (activeStreetWorld) {
+        streetRoot.remove(activeStreetWorld.group);
+        activeStreetWorld.dispose();
+        activeStreetWorld = null;
+      }
+      activeStreetData = null;
+      activeElevation = null;
+
+      // Immediately mount live 2D OSM tile ground so transitions never show blank sky/void
+      clearProvisionalGround();
+      const regionGuess = classifyRegion(lat, lon, 15);
+      provisionalGround = createProvisionalGround(
+        lat,
+        lon,
+        680,
+        layerRef.current,
+        regionGuess,
+        tileManager,
+        forceOfflineRef.current || !navigator.onLine,
+        requestRender,
+      );
+      streetRoot.add(provisionalGround.group);
 
       controls.enablePan = true;
       controls.screenSpacePanning = false;
@@ -533,9 +841,19 @@ export default function GlobeCanvas({
         streetAnchorLon,
       );
 
+      clearAheadPreload(true);
+      clearProvisionalGround();
       viewMode = 'orbital';
       streetRoot.visible = false;
       globeGroup.visible = true;
+      testCar.group.visible = false;
+      carPlacedInStreet = false;
+      pendingCarRoadSnap = false;
+      testCar.state.speedMps = 0;
+      carSpeedKmh = 0;
+      if (driveModeRef.current) {
+        onExitDriveModeRef.current();
+      }
 
       controls.enablePan = false;
       controls.minDistance = GLOBE_RADIUS + MIN_ORBITAL_ALTITUDE;
@@ -568,14 +886,14 @@ export default function GlobeCanvas({
         const dist = camera.position.distanceTo(controls.target);
         const altitudeKm = dist / 1000;
         const centerGeo = localMetersToLatLon(
-          controls.target.x,
-          controls.target.z,
+          driveModeRef.current ? testCar.state.x : controls.target.x,
+          driveModeRef.current ? testCar.state.z : controls.target.z,
           streetAnchorLat,
           streetAnchorLon,
         );
         // Compute Zoom 16-19 equivalent from camera ground distance
         const approxZoom = THREE.MathUtils.clamp(
-          Math.round(Math.log2(140000 / Math.max(25, dist)) + 8.5),
+          Math.round(Math.log2(140000 / Math.max(10, dist)) + 8.5),
           16,
           19,
         );
@@ -600,6 +918,7 @@ export default function GlobeCanvas({
           elevationSource,
           regionLabel,
           buildingCount,
+          carSpeedKmh,
         });
         return;
       }
@@ -630,6 +949,7 @@ export default function GlobeCanvas({
         elevationSource: null,
         regionLabel: null,
         buildingCount: 0,
+        carSpeedKmh: 0,
       });
     };
 
@@ -670,6 +990,50 @@ export default function GlobeCanvas({
         _prevCamPos.copy(camera.position);
 
         if (viewMode === 'street') {
+          let drivingActive = false;
+          if (driveModeRef.current && testCar.group.visible) {
+            const inp = driveInputRef.current;
+            const move = testCar.step(
+              delta,
+              inp,
+              activeElevation,
+              activeStreetData?.roads || [],
+              activeChunkOffsetX,
+              activeChunkOffsetZ,
+            );
+            carSpeedKmh = move.speedKmh;
+            drivingActive =
+              inp.forward ||
+              inp.backward ||
+              inp.left ||
+              inp.right ||
+              inp.brake ||
+              Math.abs(testCar.state.speedMps) > 0.08;
+
+            if (followCarRef.current) {
+              controls.target.x += move.dx;
+              controls.target.y += move.dy;
+              controls.target.z += move.dz;
+              camera.position.x += move.dx;
+              camera.position.y += move.dy;
+              camera.position.z += move.dz;
+
+              // Gently glide behind the moving car when user isn't manually orbiting
+              if (!userOrbiting && performance.now() - lastOrbitDragMs > 2000 && testCar.state.speedMps > 2.0) {
+                const ox = camera.position.x - controls.target.x;
+                const oz = camera.position.z - controls.target.z;
+                const curYaw = Math.atan2(ox, oz);
+                let diff = ((testCar.state.heading - curYaw + Math.PI) % (Math.PI * 2)) - Math.PI;
+                if (diff < -Math.PI) diff += Math.PI * 2;
+                const rotStep = diff * (1 - Math.exp(-1.55 * delta));
+                const cosR = Math.cos(rotStep);
+                const sinR = Math.sin(rotStep);
+                camera.position.x = controls.target.x + ox * cosR + oz * sinR;
+                camera.position.z = controls.target.z - ox * sinR + oz * cosR;
+              }
+            }
+          }
+
           controls.update();
 
           if (zoomState.active) {
@@ -684,20 +1048,101 @@ export default function GlobeCanvas({
             }
           }
 
-          // Re-anchor street world seamlessly without visual snap if camera pans > 230m
-          const panOffset = Math.hypot(controls.target.x, controls.target.z);
-          if (panOffset > 230 && streetStatus !== 'loading') {
-            const nextCenter = localMetersToLatLon(
-              controls.target.x,
-              controls.target.z,
+          // Predictive ahead-of-car & pan-triggered progressive chunk preloading measured relative to current chunk center
+          const focusX = driveModeRef.current ? testCar.state.x : controls.target.x;
+          const focusZ = driveModeRef.current ? testCar.state.z : controls.target.z;
+          const relX = focusX - activeChunkOffsetX;
+          const relZ = focusZ - activeChunkOffsetZ;
+          const anchorOffset = Math.hypot(relX, relZ);
+
+          if (driveModeRef.current && streetStatus !== 'loading') {
+            const fwdX = -Math.sin(testCar.state.heading);
+            const fwdZ = -Math.cos(testCar.state.heading);
+            const movingForward = testCar.state.speedMps > 0.45;
+            if ((movingForward || anchorOffset > 22) && !aheadPreload) {
+              const predCenter = localMetersToLatLon(
+                focusX + fwdX * 340,
+                focusZ + fwdZ * 340,
+                streetAnchorLat,
+                streetAnchorLon,
+              );
+              void startAheadPreload(predCenter.lat, predCenter.lon, fwdX, fwdZ);
+            } else if (
+              aheadPreload &&
+              movingForward &&
+              anchorOffset < 195 &&
+              fwdX * aheadPreload.dirX + fwdZ * aheadPreload.dirZ < 0.4
+            ) {
+              const predCenter = localMetersToLatLon(
+                focusX + fwdX * 340,
+                focusZ + fwdZ * 340,
+                streetAnchorLat,
+                streetAnchorLon,
+              );
+              void startAheadPreload(predCenter.lat, predCenter.lon, fwdX, fwdZ);
+            }
+          } else if (!driveModeRef.current && anchorOffset > 110 && !aheadPreload && streetStatus !== 'loading') {
+            const dirLen = anchorOffset || 1;
+            const dirX = relX / dirLen;
+            const dirZ = relZ / dirLen;
+            const predCenter = localMetersToLatLon(
+              focusX + dirX * 220,
+              focusZ + dirZ * 220,
               streetAnchorLat,
               streetAnchorLon,
             );
-            void loadStreetArea(nextCenter.lat, nextCenter.lon, true);
+            void startAheadPreload(predCenter.lat, predCenter.lon, dirX, dirZ);
           }
 
-          // Keep sky dome centered on camera & sun shadows centered on ground target
+          if (anchorOffset > 205 && aheadPreload?.ready && aheadPreload.built && aheadPreload.data && aheadPreload.elevation) {
+            // Instant <1ms swap with already preloaded chunk ahead
+            const preBuilt = aheadPreload.built;
+            const preData = aheadPreload.data;
+            const preElev = aheadPreload.elevation;
+            const preLat = aheadPreload.targetLat;
+            const preLon = aheadPreload.targetLon;
+            aheadPreload = null;
+            preloadGen += 1;
+            const preRegion = classifyRegion(preLat, preLon, preElev.meanRawElev);
+            swapStreetWorldInstance(
+              preBuilt,
+              preData,
+              preElev,
+              preRegion.label,
+              preLat,
+              preLon,
+              true,
+            );
+          } else if (anchorOffset > 520 && streetStatus === 'loading' && !usingCatchupLoad) {
+            // Emergency instant coordinate chunk catch-up so fast driving never hits world boundary
+            const aheadX = driveModeRef.current
+              ? focusX - Math.sin(testCar.state.heading) * 180
+              : focusX;
+            const aheadZ = driveModeRef.current
+              ? focusZ - Math.cos(testCar.state.heading) * 180
+              : focusZ;
+            const nextCenter = localMetersToLatLon(aheadX, aheadZ, streetAnchorLat, streetAnchorLon);
+            void loadStreetArea(nextCenter.lat, nextCenter.lon, true, true);
+          } else if (anchorOffset > 205 && streetStatus !== 'loading' && !aheadPreload) {
+            const aheadX = driveModeRef.current
+              ? focusX - Math.sin(testCar.state.heading) * 170
+              : focusX;
+            const aheadZ = driveModeRef.current
+              ? focusZ - Math.cos(testCar.state.heading) * 170
+              : focusZ;
+            const nextCenter = localMetersToLatLon(aheadX, aheadZ, streetAnchorLat, streetAnchorLon);
+            void loadStreetArea(nextCenter.lat, nextCenter.lon, true, false);
+          }
+
+          // Smooth GTA San Andreas-style chunk fade/settle progress
+          if (chunkRevealProgress < 1) {
+            chunkRevealProgress = Math.min(1, chunkRevealProgress + delta * 1.65);
+            activeStreetWorld?.setRevealProgress?.(chunkRevealProgress, chunkRevealIsSwap);
+          }
+
+          // Keep sky dome & green apron centered cleanly on camera / ground & sun shadows centered on target
           skyDome.mesh.position.copy(camera.position);
+          greenApronMesh.position.set(controls.target.x, -0.22, controls.target.z);
           keyLight.target.position.copy(controls.target);
           keyLight.position.set(
             controls.target.x + 220,
@@ -706,7 +1151,7 @@ export default function GlobeCanvas({
           );
 
           const curStreetDist = camera.position.distanceTo(controls.target);
-          if (curStreetDist > STREET_EXIT_METERS && !zoomState.active) {
+          if (curStreetDist > STREET_EXIT_METERS && !zoomState.active && !driveModeRef.current) {
             exitStreetMode(2.25);
           } else {
             renderer.render(scene, camera);
@@ -714,7 +1159,7 @@ export default function GlobeCanvas({
           }
 
           const camMoved = _prevCamPos.distanceToSquared(camera.position) > 1e-4;
-          const needsNext = zoomState.active || camMoved;
+          const needsNext = zoomState.active || camMoved || drivingActive || chunkRevealProgress < 1;
           const done = () => {
             renderBusy = false;
             if (renderDirty || needsNext) requestRender();
@@ -842,14 +1287,20 @@ export default function GlobeCanvas({
     }
 
     const onControlStart = () => {
+      userOrbiting = true;
       flyState.active = false;
       flyState.pendingStreetAltMeters = null;
       requestRender();
+    };
+    const onControlEnd = () => {
+      userOrbiting = false;
+      lastOrbitDragMs = performance.now();
     };
     const onControlChange = () => {
       requestRender();
     };
     controls.addEventListener('start', onControlStart);
+    controls.addEventListener('end', onControlEnd);
     controls.addEventListener('change', onControlChange);
 
     const onWheel = (e: WheelEvent) => {
@@ -866,11 +1317,12 @@ export default function GlobeCanvas({
           ? zoomState.targetDist
           : camera.position.distanceTo(controls.target);
         const nextDist = baseDist * factor;
-        if (nextDist > STREET_EXIT_METERS) {
+        if (nextDist > STREET_EXIT_METERS && !driveModeRef.current) {
           exitStreetMode(2.3);
           return;
         }
-        zoomState.targetDist = THREE.MathUtils.clamp(nextDist, STREET_MIN_DIST, STREET_MAX_DIST);
+        const maxStreetCap = driveModeRef.current ? 450 : STREET_MAX_DIST;
+        zoomState.targetDist = THREE.MathUtils.clamp(nextDist, STREET_MIN_DIST, maxStreetCap);
         zoomState.active = true;
         requestRender();
         return;
@@ -945,7 +1397,9 @@ export default function GlobeCanvas({
       if (viewMode === 'street') {
         const hit = _raycaster.ray.intersectPlane(_groundPlane, _hitPoint);
         if (hit) {
-          const groundY = activeElevation ? activeElevation.sampleHeight(hit.x, hit.z) : 0.5;
+          const groundY = activeElevation
+            ? activeElevation.sampleHeight(hit.x - activeChunkOffsetX, hit.z - activeChunkOffsetZ)
+            : 0.5;
           const offset = _currentDir.subVectors(camera.position, controls.target);
           offset.multiplyScalar(0.55);
           if (offset.length() < STREET_MIN_DIST) offset.setLength(STREET_MIN_DIST);
@@ -1008,6 +1462,15 @@ export default function GlobeCanvas({
         core.coreMaterial.color.set(next.polarColor);
         atmosphere.setColor(next.atmosphereColor);
         tileManager.setLayer(next);
+        if (viewMode === 'street') {
+          const geo = localMetersToLatLon(
+            driveModeRef.current ? testCar.state.x : controls.target.x,
+            driveModeRef.current ? testCar.state.z : controls.target.z,
+            streetAnchorLat,
+            streetAnchorLon,
+          );
+          void loadStreetArea(geo.lat, geo.lon, true, false);
+        }
         requestRender();
       },
       setGraticule: (v: boolean) => {
@@ -1030,15 +1493,51 @@ export default function GlobeCanvas({
         controls.autoRotate = viewMode === 'orbital' && !isSoftwareGl && v;
         requestRender();
       },
+      setDriveMode: (enabled: boolean) => {
+        if (!enabled || viewMode !== 'street') {
+          testCar.group.visible = false;
+          testCar.state.speedMps = 0;
+          carSpeedKmh = 0;
+          pendingCarRoadSnap = false;
+          pushTelemetry(true);
+          requestRender();
+          return;
+        }
+
+        if (carPlacedInStreet) {
+          // Preserve car's exact current world position and heading
+          pendingCarRoadSnap = false;
+          testCar.group.visible = true;
+          if (followCarRef.current) focusChaseCameraOnCar(false);
+        } else if (activeStreetData && activeElevation) {
+          snapCarToNearestRoad(true);
+        } else {
+          pendingCarRoadSnap = true;
+          testCar.placeAt(0, 0, 0, 0.25);
+          testCar.group.visible = true;
+          if (followCarRef.current) focusChaseCameraOnCar(true);
+        }
+        pushTelemetry(true);
+        requestRender();
+      },
+      recenterCar: () => {
+        if (viewMode === 'street' && driveModeRef.current) {
+          focusChaseCameraOnCar(true);
+          requestRender();
+        }
+      },
+      wakeLoop: () => {
+        requestRender();
+      },
       reloadStreetIfActive: () => {
         if (viewMode === 'street') {
           const geo = localMetersToLatLon(
-            controls.target.x,
-            controls.target.z,
+            driveModeRef.current ? testCar.state.x : controls.target.x,
+            driveModeRef.current ? testCar.state.z : controls.target.z,
             streetAnchorLat,
             streetAnchorLon,
           );
-          void loadStreetArea(geo.lat, geo.lon, true);
+          void loadStreetArea(geo.lat, geo.lon, true, false);
         }
       },
       startFlyTo: (target: FlyToTarget) => {
@@ -1093,11 +1592,12 @@ export default function GlobeCanvas({
             ? zoomState.targetDist
             : camera.position.distanceTo(controls.target);
           const nextDist = baseDist * factor;
-          if (nextDist > STREET_EXIT_METERS) {
+          if (nextDist > STREET_EXIT_METERS && !driveModeRef.current) {
             exitStreetMode(2.4);
             return;
           }
-          zoomState.targetDist = THREE.MathUtils.clamp(nextDist, STREET_MIN_DIST, STREET_MAX_DIST);
+          const maxStreetCap = driveModeRef.current ? 450 : STREET_MAX_DIST;
+          zoomState.targetDist = THREE.MathUtils.clamp(nextDist, STREET_MIN_DIST, maxStreetCap);
           zoomState.active = true;
           requestRender();
           return;
@@ -1120,6 +1620,9 @@ export default function GlobeCanvas({
         flyState.pendingStreetAltMeters = null;
         zoomState.active = false;
         activeStreetMarker = null;
+        carPlacedInStreet = false;
+        pendingCarRoadSnap = false;
+        testCar.placeAt(0, 0, 0, 0.25);
         marker.setLatLon(KADAPPURAM_PRESET.lat, KADAPPURAM_PRESET.lon);
         if (viewMode === 'street') {
           exitStreetMode(10500);
@@ -1140,6 +1643,7 @@ export default function GlobeCanvas({
 
       window.removeEventListener('resize', onResize);
       controls.removeEventListener('start', onControlStart);
+      controls.removeEventListener('end', onControlEnd);
       controls.removeEventListener('change', onControlChange);
       renderer.domElement.removeEventListener('wheel', onWheel, { capture: true });
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
@@ -1148,10 +1652,15 @@ export default function GlobeCanvas({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
+      clearAheadPreload(true);
+      clearProvisionalGround();
       if (activeStreetWorld) {
         activeStreetWorld.dispose();
         activeStreetWorld = null;
       }
+      testCar.dispose();
+      greenApronGeom.dispose();
+      greenApronMat.dispose();
       skyDome.dispose();
       controls.dispose();
       tileManager.dispose();
@@ -1198,6 +1707,22 @@ export default function GlobeCanvas({
   }, [autoSpin]);
 
   useEffect(() => {
+    engineRef.current?.setDriveMode(driveMode);
+  }, [driveMode]);
+
+  useEffect(() => {
+    if (driveWakeNonce > 0) {
+      engineRef.current?.wakeLoop();
+    }
+  }, [driveWakeNonce]);
+
+  useEffect(() => {
+    if (recenterCarNonce > 0) {
+      engineRef.current?.recenterCar();
+    }
+  }, [recenterCarNonce]);
+
+  useEffect(() => {
     engineRef.current?.reloadStreetIfActive();
   }, [forceOffline]);
 
@@ -1218,6 +1743,13 @@ export default function GlobeCanvas({
       engineRef.current?.resetView();
     }
   }, [resetNonce]);
+
+  useEffect(() => {
+    if (cacheClearNonce > 0) {
+      engineRef.current?.reloadStreetIfActive();
+      engineRef.current?.wakeLoop();
+    }
+  }, [cacheClearNonce]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#060913]">

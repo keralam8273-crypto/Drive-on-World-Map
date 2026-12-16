@@ -56,7 +56,7 @@ export function classifyRegion(lat: number, lon: number, meanElevationM = 20): R
       rockColor: '#7c7b78',
       waterColor: '#1979a9',
       treeType: 'coconut-palm',
-      wallPalette: ['#f4ecdd', '#efe2ce', '#f8f2e7', '#e7d5be', '#f1e4d4'],
+      wallPalette: ['#f6efe1', '#edd4bf', '#dae5d7', '#efe0bc', '#dce5ee', '#e8d7c6'],
       roofPalette: ['#b84c33', '#c85b3f', '#a6412b', '#c15238'],
     };
   }
@@ -74,7 +74,7 @@ export function classifyRegion(lat: number, lon: number, meanElevationM = 20): R
       rockColor: '#9c8b76',
       waterColor: '#1e7fa8',
       treeType: 'date-palm',
-      wallPalette: ['#ebe0cc', '#e3d2b8', '#f2e8d6', '#dac7aa'],
+      wallPalette: ['#ebe0cc', '#e3cfb4', '#f2e8d6', '#dac4a6', '#e6d6c3', '#ded8ce'],
       roofPalette: ['#d8cbb5', '#cbbba3', '#e0d5c1'],
     };
   }
@@ -92,7 +92,7 @@ export function classifyRegion(lat: number, lon: number, meanElevationM = 20): R
       rockColor: '#757d87',
       waterColor: '#1f6c96',
       treeType: 'conifer',
-      wallPalette: ['#e9e6df', '#d9d3c9', '#dfd9ce', '#cbd2d9'],
+      wallPalette: ['#e9e6df', '#d9d3c9', '#dfd9ce', '#cbd2d9', '#e5ded4', '#d4dce3'],
       roofPalette: ['#394452', '#475361', '#5c4638', '#2f3844'],
     };
   }
@@ -110,7 +110,7 @@ export function classifyRegion(lat: number, lon: number, meanElevationM = 20): R
       rockColor: '#7e7d79',
       waterColor: '#1b7da8',
       treeType: 'coconut-palm',
-      wallPalette: ['#f3ebd9', '#eae0cd', '#f7f2e8', '#e3d6c1'],
+      wallPalette: ['#f3ebd9', '#ead5c1', '#dbe4d7', '#efe2c3', '#dce4ec', '#e5d4be'],
       roofPalette: ['#ba4e35', '#c95c3f', '#a8452e'],
     };
   }
@@ -127,7 +127,7 @@ export function classifyRegion(lat: number, lon: number, meanElevationM = 20): R
     rockColor: '#7d828a',
     waterColor: '#1d75a0',
     treeType: 'broadleaf',
-    wallPalette: ['#eae5dc', '#dcd5ca', '#e3ddd4', '#d5c4b4', '#eff1f5'],
+    wallPalette: ['#eae5dc', '#dcd5ca', '#e3ddd4', '#d8c5b4', '#e0e7ef', '#e5dec8'],
     roofPalette: ['#4a5360', '#5d504a', '#7c4e3e', '#3c4552'],
   };
 }

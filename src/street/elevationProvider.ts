@@ -1,4 +1,10 @@
 import { latDegToMercatorY } from '../globe/projection';
+import {
+  fetchAndCacheTileBlob,
+  readCachedElevation,
+  registerCacheResetListener,
+  writeCachedElevation,
+} from './offlineCache';
 
 const METERS_PER_DEG_LAT = 111319.49;
 const TERRARIUM_ZOOM = 14;
@@ -11,6 +17,7 @@ export interface ElevationField {
   minRawElev: number;
   maxRawElev: number;
   meanRawElev: number;
+  baseElevUsed: number;
   isCoastal: boolean;
   source: 'terrarium' | 'procedural';
   sampleHeight: (xEast: number, zSouth: number) => number;
@@ -43,6 +50,43 @@ export function localMetersToLatLon(
 
 // Cache decoded Terrarium tile pixel arrays in memory
 const tilePixelCache = new Map<string, Uint8ClampedArray | null>();
+registerCacheResetListener(() => {
+  tilePixelCache.clear();
+});
+
+function elevCacheKey(centerLat: number, centerLon: number, halfExtent: number, gridSegments: number): string {
+  return `${Math.round(centerLat * 360)}:${Math.round(centerLon * 360)}:${halfExtent}:${gridSegments}`;
+}
+
+function decodeBlobToTilePixels(blob: Blob): Promise<Uint8ClampedArray | null> {
+  return new Promise((resolve) => {
+    const objUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      URL.revokeObjectURL(objUrl);
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = TILE_SIZE;
+        canvas.height = TILE_SIZE;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, TILE_SIZE, TILE_SIZE);
+        resolve(ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      resolve(null);
+    };
+    img.src = objUrl;
+  });
+}
 
 async function loadTerrariumTilePixels(z: number, x: number, y: number): Promise<Uint8ClampedArray | null> {
   const key = `${z}/${x}/${y}`;
@@ -51,6 +95,17 @@ async function loadTerrariumTilePixels(z: number, x: number, y: number): Promise
   }
 
   const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+  const cacheBlobKey = `terrarium/${key}`;
+  const blob = await fetchAndCacheTileBlob(url, cacheBlobKey, 3200);
+  if (blob) {
+    const pixels = await decodeBlobToTilePixels(blob);
+    if (pixels) {
+      tilePixelCache.set(key, pixels);
+      return pixels;
+    }
+  }
+
+  if (!navigator.onLine) return null;
 
   return new Promise((resolve) => {
     const img = new Image();
@@ -142,7 +197,64 @@ export async function sampleLocalElevationGrid(
   halfExtentMeters = 680,
   gridSegments = 76,
   forceOffline = false,
+  sessionBaseElev?: number,
 ): Promise<ElevationField> {
+  const eKey = elevCacheKey(centerLat, centerLon, halfExtentMeters, gridSegments);
+  const cachedRecord = await readCachedElevation(eKey);
+  if (
+    cachedRecord &&
+    cachedRecord.rawGrid.length === (gridSegments + 1) * (gridSegments + 1) &&
+    (cachedRecord.source === 'terrarium' || forceOffline || !navigator.onLine)
+  ) {
+    const gridSize = cachedRecord.gridSize;
+    const rawGrid = Float32Array.from(cachedRecord.rawGrid);
+    const baseElevUsed = sessionBaseElev !== undefined ? sessionBaseElev : cachedRecord.minRawElev;
+    const isCoastal = baseElevUsed <= 1.25 || cachedRecord.minRawElev <= 1.25;
+    const coastalFloorMode = baseElevUsed <= 1.25;
+    const heights = new Float32Array(gridSize * gridSize);
+
+    for (let i = 0; i < rawGrid.length; i++) {
+      const r = rawGrid[i];
+      if (coastalFloorMode) {
+        heights[i] = r <= 0.1 ? 0 : Math.min(85, r * 1.15);
+      } else {
+        heights[i] = Math.min(120, Math.max(0, (r - baseElevUsed) * 0.65 + 0.4));
+      }
+    }
+
+    const sampleGrid = (grid: Float32Array, xEast: number, zSouth: number): number => {
+      const u = ((xEast + halfExtentMeters) / (halfExtentMeters * 2)) * gridSegments;
+      const v = ((zSouth + halfExtentMeters) / (halfExtentMeters * 2)) * gridSegments;
+      const ix0 = Math.max(0, Math.min(gridSegments - 1, Math.floor(u)));
+      const iz0 = Math.max(0, Math.min(gridSegments - 1, Math.floor(v)));
+      const ix1 = Math.min(gridSegments, ix0 + 1);
+      const iz1 = Math.min(gridSegments, iz0 + 1);
+      const wx = Math.max(0, Math.min(1, u - ix0));
+      const wz = Math.max(0, Math.min(1, v - iz0));
+
+      const h00 = grid[iz0 * gridSize + ix0];
+      const h10 = grid[iz0 * gridSize + ix1];
+      const h01 = grid[iz1 * gridSize + ix0];
+      const h11 = grid[iz1 * gridSize + ix1];
+
+      return (h00 * (1 - wx) + h10 * wx) * (1 - wz) + (h01 * (1 - wx) + h11 * wx) * wz;
+    };
+
+    return {
+      halfExtent: halfExtentMeters,
+      gridSize,
+      heights,
+      minRawElev: cachedRecord.minRawElev,
+      maxRawElev: cachedRecord.maxRawElev,
+      meanRawElev: cachedRecord.meanRawElev,
+      baseElevUsed,
+      isCoastal,
+      source: cachedRecord.source,
+      sampleHeight: (xEast: number, zSouth: number) => sampleGrid(heights, xEast, zSouth),
+      sampleRawElevation: (xEast: number, zSouth: number) => sampleGrid(rawGrid, xEast, zSouth),
+    };
+  }
+
   const gridSize = gridSegments + 1;
   const rawGrid = new Float32Array(gridSize * gridSize);
 
@@ -227,17 +339,19 @@ export async function sampleLocalElevationGrid(
   }
 
   const meanRaw = sumRaw / (gridSize * gridSize);
-  const isCoastal = minRaw <= 1.25;
+  const baseElevUsed = sessionBaseElev !== undefined ? sessionBaseElev : minRaw;
+  const isCoastal = baseElevUsed <= 1.25 || minRaw <= 1.25;
+  const coastalFloorMode = baseElevUsed <= 1.25;
   const heights = new Float32Array(gridSize * gridSize);
 
   for (let i = 0; i < rawGrid.length; i++) {
     const r = rawGrid[i];
-    if (isCoastal) {
-      // Keep sea flat at y = 0 and give coastal land subtle natural relief
+    if (coastalFloorMode) {
+      // Keep sea flat at y = 0 and give coastal land subtle natural relief consistently across chunks
       heights[i] = r <= 0.1 ? 0 : Math.min(85, r * 1.15);
     } else {
-      // Normalize inland terrain relative to local valley floor
-      heights[i] = Math.min(110, Math.max(0, (r - minRaw) * 0.65) + 0.4);
+      // Normalize inland terrain relative to fixed session floor so adjacent chunks share exact heights
+      heights[i] = Math.min(120, Math.max(0, (r - baseElevUsed) * 0.65 + 0.4));
     }
   }
 
@@ -259,6 +373,18 @@ export async function sampleLocalElevationGrid(
     return (h00 * (1 - wx) + h10 * wx) * (1 - wz) + (h01 * (1 - wx) + h11 * wx) * wz;
   };
 
+  if (usedTerrarium || forceOffline || !navigator.onLine) {
+    void writeCachedElevation(eKey, {
+      gridSize,
+      halfExtent: halfExtentMeters,
+      minRawElev: minRaw,
+      maxRawElev: maxRaw,
+      meanRawElev: meanRaw,
+      source: usedTerrarium ? 'terrarium' : 'procedural',
+      rawGrid: Array.from(rawGrid),
+    });
+  }
+
   return {
     halfExtent: halfExtentMeters,
     gridSize,
@@ -266,9 +392,16 @@ export async function sampleLocalElevationGrid(
     minRawElev: minRaw,
     maxRawElev: maxRaw,
     meanRawElev: meanRaw,
+    baseElevUsed,
     isCoastal,
     source: usedTerrarium ? 'terrarium' : 'procedural',
     sampleHeight: (xEast: number, zSouth: number) => sampleGrid(heights, xEast, zSouth),
     sampleRawElevation: (xEast: number, zSouth: number) => sampleGrid(rawGrid, xEast, zSouth),
   };
 }
+
+export async function precacheElevationChunk(lat: number, lon: number): Promise<number> {
+  const field = await sampleLocalElevationGrid(lat, lon, 680, 76, false);
+  return field.heights.length * 4 + 256;
+}
+
