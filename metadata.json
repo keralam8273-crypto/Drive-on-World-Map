@@ -1,0 +1,6 @@
+{
+  "name": "TerraOSM — 3D OpenStreetMap Globe",
+  "description": "Interactive 3D Earth globe mapped with live Web Mercator OpenStreetMap tiles, smooth orbital navigation, place search, and full OpenStreetMap attribution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
